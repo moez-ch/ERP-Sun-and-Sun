@@ -120,21 +120,29 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   // Multinet ticked = meal allowance that day; Travel ticked = double allowance (Travel always includes Multinet).
   // Neither = 0, Multinet only = 1 unit, Multinet + Travel = 2 units. No money is shown here, only days / units.
   // Automatic (nothing stored): Multinet on for full M days only (no Multinet for a half-day ½RT day); Travel off.
-  const autoMultinet = code => code === "M";
+  // Worked (2 Dec 2026, third box): the day counts as a worked day. Automatic = ticked on full working days (M) and half days (½RT).
+  // Saturday is a work day (M) but gets NO automatic Multinet from SAT_NO_MULTINET_FROM on; work from home = Worked ticked, Multinet unticked.
+  // Unticking Worked = the day was not worked: no automatic Multinet, and the day is sent to Odoo as cleared (no work entry).
+  const SAT_NO_MULTINET_FROM = "2026-12-01";
+  const autoWorked = code => code === "M" || code === "HRT";
+  const autoMultinet = (code, day, worked) => code === "M" && worked && !(day.dow === 6 && day.key >= SAT_NO_MULTINET_FROM);
   const flagsOf = (empKey, day) => {
     const c = cellOf(empKey, day) || {};
     const code = codeOf(empKey, day);
+    const worked = c.worked == null ? autoWorked(code) : !!c.worked;
     const travel = c.travel == null ? false : !!c.travel;
-    const multinet = travel || (c.multinet == null ? autoMultinet(code) : !!c.multinet);
-    return { multinet, travel, manual: c.multinet != null || c.travel != null };
+    const multinet = travel || (c.multinet == null ? autoMultinet(code, day, worked) : !!c.multinet);
+    return { multinet, travel, worked, manual: c.multinet != null || c.travel != null || c.worked != null };
   };
-  function setFlags(emp, day, multinet, travel) {
+  function setFlags(emp, day, multinet, travel, worked) {
     if (travel) multinet = true;
     const code = codeOf(emp.key, day);
-    const body = { multinet: multinet === autoMultinet(code) ? null : multinet, travel: travel ? true : null, emp_name: emp.name };
+    const body = { multinet: multinet === autoMultinet(code, day, worked) ? null : multinet, travel: travel ? true : null,
+      worked: worked === autoWorked(code) ? null : worked, emp_name: emp.name };
     setSheet(s => {
       const empCells = { ...(s.cells[emp.key] || {}) };
-      empCells[day.key] = { ...(empCells[day.key] || { code: "" }), multinet: body.multinet == null ? null : (body.multinet ? 1 : 0), travel: body.travel ? 1 : null };
+      empCells[day.key] = { ...(empCells[day.key] || { code: "" }), multinet: body.multinet == null ? null : (body.multinet ? 1 : 0), travel: body.travel ? 1 : null,
+        worked: body.worked == null ? null : (body.worked ? 1 : 0) };
       return { ...s, cells: { ...s.cells, [emp.key]: empCells } };
     });
     fetch(`/attendance/sheet/${encodeURIComponent(emp.key)}/${day.key}`, { method: "PUT", headers: authHeaders(), body: JSON.stringify(body) })
@@ -143,11 +151,12 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   }
   // per-person totals for the summary on the right (a ½RT day counts half M, half RT)
   const summaryOf = empKey => {
-    const t = { M: 0, HT: 0, RT: 0, I: 0, U: 0, R: 0, L: 0, multinet: 0, travel: 0, units: 0, lateArr: 0, earlyArr: 0, earlyDep: 0, lateDep: 0, net: 0, hourLeave: 0, restWork: 0 };
+    const t = { M: 0, worked: 0, HT: 0, RT: 0, I: 0, U: 0, R: 0, L: 0, multinet: 0, travel: 0, units: 0, lateArr: 0, earlyArr: 0, earlyDep: 0, lateDep: 0, net: 0, hourLeave: 0, restWork: 0 };
     days.forEach(d => {
       const code = codeOf(empKey, d);
       if (code === "HRT") { t.M += 0.5; t.RT += 0.5; } else if (code in t) t[code] += 1;
       const f = flagsOf(empKey, d);
+      if (f.worked) t.worked += code === "HRT" ? 0.5 : 1;
       if (f.multinet) { t.multinet += 1; t.units += f.travel ? 2 : 1; }
       if (f.travel) t.travel += 1;
       const c = dayClock(sheet.hourly[empKey]?.[d.key], code);
@@ -189,7 +198,9 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   // ── Odoo link ── every day goes to Odoo work entries and the month's totals to "Aylık Puantaj" (Bordro > Raporlama).
   // A change is sent ~30 s later (several quick changes = one send); the month button sends everyone at once.
   const rowFor = emp => ({ emp_key: emp.key, name: emp.name, company: emp.company || "",
-    days: days.map(d => ({ date: d.key, code: codeOf(emp.key, d) })), summary: summaryOf(emp.key) });
+    // a working day with the Worked box unticked = not worked: sent as HT, which the Odoo automation turns into "clear that day"
+    days: days.map(d => { const code = codeOf(emp.key, d); return { date: d.key, code: (code === "M" || code === "HRT") && !flagsOf(emp.key, d).worked ? "HT" : code }; }),
+    summary: summaryOf(emp.key) });
   const rowForRef = useRef(rowFor);
   rowForRef.current = rowFor;
   const pushTimers = useRef({});
@@ -231,7 +242,9 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   }
   // [key, header, tooltip, width, format]
   const SUMMARY_COLS = [
-    ["M", "M", tr("Working days", "Çalışma günü"), 36, "n"], ["HT", "HT", tr("Weekly rest", "Hafta tatili"), 36, "n"],
+    ["M", "M", tr("Working days", "Çalışma günü"), 36, "n"],
+    ["worked", "✔", tr("Days worked (Worked box; Saturdays and work from home count, with or without Multinet)", "Çalışılan gün (Çalıştı kutusu; Cumartesi ve evden çalışma dahil, Multinet olsa da olmasa da)"), 36, "n"],
+    ["HT", "HT", tr("Weekly rest", "Hafta tatili"), 36, "n"],
     ["RT", "RT", tr("Public holiday", "Resmi tatil"), 36, "n"], ["L", "L", tr("Leave (from the leave system)", "İzin (izin sisteminden)"), 36, "n"],
     ["I", "İ", tr("Paid leave", "Ücretli izin"), 36, "n"], ["U", "Üİ", tr("Unpaid leave", "Ücretsiz izin"), 36, "n"], ["R", "R", tr("Sick leave / report", "Raporlu"), 36, "n"],
     ["multinet", "🍽", tr("Days with Multinet", "Multinet'li gün"), 36, "n"], ["travel", "✈", tr("Travel days (double)", "Seyahat günü (çift)"), 36, "n"],
@@ -367,7 +380,7 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
                   const h = holidayMap[d.key];
                   return (
                     <th key={d.key} title={`${d.day} ${DOW_FULL[d.dow]}${h ? " — " + (lang === "tr" ? h.name_tr : (h.name_en || h.name_tr)) : ""}`}
-                      style={{ ...th, minWidth: 38, color: d.dow === 0 ? colors.textDim : h ? (colors.primaryLight || colors.primary) : colors.accent }}>
+                      style={{ ...th, minWidth: 46, color: d.dow === 0 ? colors.textDim : h ? (colors.primaryLight || colors.primary) : colors.accent }}>
                       <div style={{ fontSize: 12 }}>{d.day}</div>
                       <div style={{ fontWeight: 400 }}>{DOW[d.dow]}</div>
                     </th>
@@ -410,10 +423,14 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
                         )}
                         {(() => { const f = flagsOf(emp.key, d); return (
                           <div style={{ display: "flex", justifyContent: "center", gap: 1, paddingBottom: 3, outline: f.manual ? `1px dashed ${colors.textDim}` : "none", outlineOffset: -1 }}>
-                            <input type="checkbox" checked={f.multinet} onChange={e => setFlags(emp, d, e.target.checked, e.target.checked ? f.travel : false)}
+                            <input type="checkbox" checked={f.multinet} onChange={e => setFlags(emp, d, e.target.checked, e.target.checked ? f.travel : false, f.worked)}
                               title={tr("Multinet (meal allowance)", "Multinet (yemek)")} style={{ width: 12, height: 12, margin: 0, cursor: "pointer", accentColor: colors.success }} />
-                            <input type="checkbox" checked={f.travel} onChange={e => setFlags(emp, d, f.multinet || e.target.checked, e.target.checked)}
+                            <input type="checkbox" checked={f.travel} onChange={e => setFlags(emp, d, f.multinet || e.target.checked, e.target.checked, f.worked)}
                               title={tr("Travel (double meal allowance)", "Seyahat (çift yemek)")} style={{ width: 12, height: 12, margin: 0, cursor: "pointer", accentColor: colors.accent }} />
+                            <input type="checkbox" checked={f.worked}
+                              onChange={e => e.target.checked ? setFlags(emp, d, autoMultinet(codeOf(emp.key, d), d, true), f.travel, true) : setFlags(emp, d, false, false, false)}
+                              title={tr("Worked (counts as a worked day — e.g. Saturday or work from home, no Multinet needed). Unticking = not worked.", "Çalıştı (çalışılan gün sayılır — örn. Cumartesi veya evden çalışma, Multinet gerekmez). İşareti kaldırmak = çalışılmadı.")}
+                              style={{ width: 12, height: 12, margin: 0, cursor: "pointer", accentColor: "#4da3ff" }} />
                           </div>); })()}
                       </td>
                     );
@@ -468,8 +485,8 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
         </div>
       )}
       <div style={{ fontSize: 10, color: colors.textDim, marginTop: 6 }}>
-        {tr("Under each day: first box = Multinet (meal allowance), second box = Travel (double allowance; also ticks Multinet). Multinet is ticked automatically on full working days (M) only, not on half days (½RT). ",
-            "Her günün altında: ilk kutu = Multinet (yemek), ikinci kutu = Seyahat (çift yemek; Multinet'i de işaretler). Multinet yalnızca tam çalışma günlerinde (M) otomatik işaretlidir, yarım günde (½RT) değil. ")}
+        {tr("Under each day: first box = Multinet (meal allowance), second box = Travel (double allowance; also ticks Multinet), third (blue) box = Worked (the day counts as worked). Multinet is ticked automatically on full working days (M) only, not on half days (½RT) and not on Saturdays (from 1 December 2026). Work from home or a Saturday: leave Worked ticked, no Multinet. Unticking Worked = not worked (no Multinet, and the day is cleared in Odoo). ",
+            "Her günün altında: ilk kutu = Multinet (yemek), ikinci kutu = Seyahat (çift yemek; Multinet'i de işaretler), üçüncü (mavi) kutu = Çalıştı (gün çalışılan gün sayılır). Multinet yalnızca tam çalışma günlerinde (M) otomatik işaretlidir; yarım günde (½RT) ve Cumartesi günleri (1 Aralık 2026'dan itibaren) değil. Evden çalışma veya Cumartesi: Çalıştı işaretli kalır, Multinet yok. Çalıştı işaretini kaldırmak = çalışılmadı (Multinet yok ve gün Odoo'da silinir). ")}
         {tr("Right: M / HT / RT / L / İ / R day counts, 🍽 days with Multinet, ✈ travel days, Σ🍽 Multinet units (a travel day counts twice), late/early arrivals and departures, total status and hourly leave (h:mm). L and hourly leave (⏱) come from approved leave in Odoo. ",
             "Sağda: M / HT / RT / L / İ / R gün sayıları, 🍽 Multinet'li gün, ✈ seyahat günü, Σ🍽 Multinet birimi (seyahat günü iki sayılır), geç/erken giriş ve çıkışlar, toplam durum ve saatlik izin (s:dk). L ve saatlik izin (⏱) Odoo'daki onaylı izinlerden gelir. ")}
         {tr("Linked to Odoo: each change is sent about 30 seconds later — every day becomes an Odoo work entry (M = Attendance, ½RT = half Attendance + half holiday, RT = holiday, İ = Paid Time Off, Üİ = Unpaid, R = Sick; L comes from Odoo itself) and the totals go to Bordro > Raporlama > Aylık Puantaj. ",

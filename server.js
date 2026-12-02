@@ -588,6 +588,7 @@ db.exec(`
     code       TEXT DEFAULT '',
     multinet   INTEGER,
     travel     INTEGER,
+    worked     INTEGER,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_by TEXT DEFAULT '',
     UNIQUE(emp_key, date)
@@ -615,6 +616,8 @@ db.exec(`
     half    INTEGER DEFAULT 0
   );
 `);
+// 2 Dec 2026: third box "Worked" (NULL = automatic: worked on M / ½RT days) - existing databases get the column here
+try { db.exec(`ALTER TABLE attendance_sheet ADD COLUMN worked INTEGER`); } catch {}
 if (db.prepare("SELECT COUNT(*) as c FROM attendance_holidays").get().c === 0) {
   // official Turkish public holidays; half = arife (afternoon off). Religious holidays follow the Diyanet calendar.
   const ins = db.prepare("INSERT INTO attendance_holidays (date, name_tr, name_en, half) VALUES (?, ?, ?, ?)");
@@ -2130,8 +2133,8 @@ app.get("/attendance/sheet", authenticate, async (req, res) => {
   if (!employees) employees = db.prepare("SELECT name FROM attendance_employees ORDER BY sort_order, id").all()
     .map(r => ({ key: "n:" + r.name, odoo_id: null, name: r.name, company_id: null, company: "" }));
   const cells = {};
-  db.prepare("SELECT emp_key, date, code, multinet, travel FROM attendance_sheet WHERE date LIKE ?").all(prefix + "%")
-    .forEach(r => { (cells[r.emp_key] = cells[r.emp_key] || {})[r.date] = { code: r.code || "", multinet: r.multinet, travel: r.travel }; });
+  db.prepare("SELECT emp_key, date, code, multinet, travel, worked FROM attendance_sheet WHERE date LIKE ?").all(prefix + "%")
+    .forEach(r => { (cells[r.emp_key] = cells[r.emp_key] || {})[r.date] = { code: r.code || "", multinet: r.multinet, travel: r.travel, worked: r.worked }; });
   // full-day leave / holiday already entered in the old tracker -> suggested automatic code (İ / RT)
   const legacy = {};
   const hourly = {};   // check-in / check-out per person per day (the old tracker's records; the hourly log edits these)
@@ -2197,13 +2200,13 @@ app.get("/attendance/sheet", authenticate, async (req, res) => {
   });
   res.json({ employees, cells, legacy, hourly, recName, leaves, holidays, fromOdoo, odooError, leavesError, month: monthRows, carryIn, prevYm });
 });
-// PUT /attendance/sheet/:empKey/:date { code?, multinet?, travel?, emp_name? } — code '' = back to automatic
+// PUT /attendance/sheet/:empKey/:date { code?, multinet?, travel?, worked?, emp_name? } — code '' = back to automatic; worked null = automatic
 app.put("/attendance/sheet/:empKey/:date", authenticate, (req, res) => {
   const { empKey, date } = req.params;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^[on]:/.test(empKey)) return res.status(400).json({ error: "bad key or date" });
   const b = req.body || {};
-  const cur = db.prepare("SELECT code, multinet, travel FROM attendance_sheet WHERE emp_key = ? AND date = ?").get(empKey, date)
-    || { code: "", multinet: null, travel: null };
+  const cur = db.prepare("SELECT code, multinet, travel, worked FROM attendance_sheet WHERE emp_key = ? AND date = ?").get(empKey, date)
+    || { code: "", multinet: null, travel: null, worked: null };
   const next = { ...cur };
   if ("code" in b) {
     if (!ATT_SHEET_CODES.has(b.code)) return res.status(400).json({ error: "unknown code" });
@@ -2211,13 +2214,14 @@ app.put("/attendance/sheet/:empKey/:date", authenticate, (req, res) => {
   }
   if ("multinet" in b) next.multinet = b.multinet == null ? null : (b.multinet ? 1 : 0);
   if ("travel" in b) next.travel = b.travel == null ? null : (b.travel ? 1 : 0);
+  if ("worked" in b) next.worked = b.worked == null ? null : (b.worked ? 1 : 0);
   db.prepare(`
-    INSERT INTO attendance_sheet (emp_key, emp_name, date, code, multinet, travel, updated_at, updated_by)
-    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
-    ON CONFLICT(emp_key, date) DO UPDATE SET code = excluded.code, multinet = excluded.multinet, travel = excluded.travel,
+    INSERT INTO attendance_sheet (emp_key, emp_name, date, code, multinet, travel, worked, updated_at, updated_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+    ON CONFLICT(emp_key, date) DO UPDATE SET code = excluded.code, multinet = excluded.multinet, travel = excluded.travel, worked = excluded.worked,
       emp_name = CASE WHEN excluded.emp_name <> '' THEN excluded.emp_name ELSE attendance_sheet.emp_name END,
       updated_at = CURRENT_TIMESTAMP, updated_by = excluded.updated_by
-  `).run(empKey, String(b.emp_name || ""), date, next.code, next.multinet, next.travel, String(req.user?.name || req.user?.email || ""));
+  `).run(empKey, String(b.emp_name || ""), date, next.code, next.multinet, next.travel, next.worked, String(req.user?.name || req.user?.email || ""));
   res.json({ ok: true, cell: next });
 });
 // PUT /attendance/month/:empKey/:ym  (admin) { added_ot? (minutes) } or { item: net|hourLeave|overtime, decision: ''|include|carry, amount? (minutes) }
@@ -2266,7 +2270,7 @@ app.post("/attendance/sheet/push", authenticate, async (req, res) => {
       const vals = {
         x_employee_id: empId, x_ym: ym, x_donem: `${ym}-01`, x_sirket: r.company || "",
         x_m: s.M || 0, x_ht: s.HT || 0, x_rt: s.RT || 0, x_l: s.L || 0, x_i: s.I || 0, x_u: s.U || 0, x_r: s.R || 0,
-        x_multinet_gun: s.multinet || 0, x_seyahat_gun: s.travel || 0, x_multinet_birim: s.units || 0,
+        x_multinet_gun: s.multinet || 0, x_seyahat_gun: s.travel || 0, x_multinet_birim: s.units || 0, x_calisilan_gun: s.worked || 0,
         x_gec_giris: h(s.lateArr), x_erken_giris: h(s.earlyArr), x_erken_cikis: h(s.earlyDep), x_gec_cikis: h(s.lateDep),
         x_toplam_durum: h(s.net), x_saatlik_izin: h(s.hourLeave), x_ek_mesai: h(s.addOT), x_fazla_mesai: h(s.overtime),
         x_devreden_durum: h(s.carried?.net), x_devreden_izin: h(s.carried?.hourLeave), x_devreden_fm: h(s.carried?.overtime),
