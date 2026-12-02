@@ -61,6 +61,10 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   const [loading, setLoading] = useState(true);
   const [company, setCompany] = useState("__all__");
   const [search, setSearch] = useState("");
+  // employee picker: ticked employees are the only ones shown (nothing ticked = everyone); the choice is remembered in this browser until changed
+  const [picked, setPicked] = useState(() => { try { const v = JSON.parse(localStorage.getItem("att_picked_employees") || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } });
+  const [pickOpen, setPickOpen] = useState(false);
+  const savePicked = list => { setPicked(list); try { localStorage.setItem("att_picked_employees", JSON.stringify(list)); } catch {} };
   const [showHolidays, setShowHolidays] = useState(false);
   const [reload, setReload] = useState(0);
 
@@ -271,6 +275,7 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   }, [sheet.employees]);
   const shown = sheet.employees.filter(e =>
     (company === "__all__" || (e.company || "") === company) &&
+    (!picked.length || picked.includes(e.key)) &&
     (!search.trim() || e.name.toLocaleLowerCase("tr").includes(search.trim().toLocaleLowerCase("tr"))));
 
   const codeStyle = code => ({
@@ -306,6 +311,28 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
           <option value="__all__">{tr("All companies", "Tüm şirketler")} ({sheet.employees.length})</option>
           {companies.map(([c, n]) => <option key={c || "_none"} value={c}>{c || tr("No company set", "Şirket girilmemiş")} ({n})</option>)}
         </select>
+        <div style={{ position: "relative" }}>
+          <button onClick={() => setPickOpen(o => !o)}
+            style={{ background: colors.surface, border: `1px solid ${picked.length ? colors.accent : colors.border}`, borderRadius: 6, padding: "6px 10px", color: colors.text, fontSize: 12, cursor: "pointer", fontFamily: font, minWidth: 170, textAlign: "left" }}>
+            {picked.length ? `${tr("Employees", "Çalışanlar")} (${picked.length} ${tr("selected", "seçili")})` : `${tr("All employees", "Tüm çalışanlar")} (${sheet.employees.length})`} ▾
+          </button>
+          {pickOpen && (
+            <div style={{ position: "absolute", top: "100%", left: 0, zIndex: 20, marginTop: 4, background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 6, padding: 6, minWidth: 260, maxHeight: 360, overflowY: "auto", boxShadow: "0 6px 20px rgba(0,0,0,.5)" }}>
+              <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                <button onClick={() => savePicked(sheet.employees.map(e => e.key))} style={{ flex: 1, background: "transparent", border: `1px solid ${colors.border}`, borderRadius: 4, color: colors.textMuted, fontSize: 11, cursor: "pointer", padding: "3px 6px", fontFamily: font }}>{tr("Tick all", "Tümünü işaretle")}</button>
+                <button onClick={() => savePicked([])} style={{ flex: 1, background: "transparent", border: `1px solid ${colors.border}`, borderRadius: 4, color: colors.textMuted, fontSize: 11, cursor: "pointer", padding: "3px 6px", fontFamily: font }}>{tr("Clear (show everyone)", "Temizle (herkesi göster)")}</button>
+                <button onClick={() => setPickOpen(false)} style={{ background: colors.accent, border: "none", borderRadius: 4, color: "#000", fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "3px 10px", fontFamily: font }}>OK</button>
+              </div>
+              {sheet.employees.map(e => (
+                <label key={e.key} style={{ display: "flex", alignItems: "center", gap: 8, padding: "3px 4px", fontSize: 12, color: colors.text, cursor: "pointer" }}>
+                  <input type="checkbox" checked={picked.includes(e.key)} style={{ accentColor: colors.accent }}
+                    onChange={ev => savePicked(ev.target.checked ? [...picked, e.key] : picked.filter(k => k !== e.key))} />
+                  {e.name}
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder={tr("Search name…", "İsim ara…")}
           style={{ background: colors.surface, border: `1px solid ${colors.border}`, borderRadius: 6, padding: "6px 10px", color: colors.text, fontSize: 12, fontFamily: font, width: 160 }} />
         <button onClick={() => setReload(r => r + 1)} title={tr("Reload employees from Odoo", "Çalışanları Odoo'dan yenile")}
