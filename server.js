@@ -2095,14 +2095,15 @@ async function attendanceOdooEmployees(force) {
   if (!force && _attOdooEmp.list && Date.now() - _attOdooEmp.at < 5 * 60 * 1000) return _attOdooEmp.list;
   let rows;
   try {
-    rows = await odooExec("hr.employee", "search_read", [[["active", "=", true]]], { fields: ["name", "x_sirket_id"], order: "name" });
+    // active people + archived people that have a departure date (they still belong to the months up to their last day)
+    rows = await odooExec("hr.employee", "search_read", [["|", ["active", "=", true], ["departure_date", "!=", false]]], { fields: ["name", "x_sirket_id", "departure_date"], order: "name", context: { active_test: false } });
   } catch (e) {
     rows = await odooExec("hr.employee", "search_read", [[["active", "=", true]]], { fields: ["name"], order: "name" });
   }
   if (rows === null) return null;
   _attOdooEmp = { at: Date.now(), list: rows.map(r => ({
     key: "o:" + r.id, odoo_id: r.id, name: r.name,
-    company_id: r.x_sirket_id ? r.x_sirket_id[0] : null, company: r.x_sirket_id ? r.x_sirket_id[1] : "" })) };
+    company_id: r.x_sirket_id ? r.x_sirket_id[0] : null, company: r.x_sirket_id ? r.x_sirket_id[1] : "", departure: r.departure_date || "" })) };
   return _attOdooEmp.list;
 }
 // the old tracker stores people under its own spelling ("Mohamed Ali Naguez" vs Odoo "Mohamed Ali"):
@@ -2130,6 +2131,8 @@ app.get("/attendance/sheet", authenticate, async (req, res) => {
   let employees = null, odooError = "";
   try { employees = await attendanceOdooEmployees(req.query.refresh === "1"); } catch (e) { odooError = e.message; }
   const fromOdoo = !!employees;
+  // synced with the Odoo employee card: someone who left (Departure date) is listed up to and including the month they left, not after
+  if (employees) employees = employees.filter(e => !e.departure || e.departure >= `${prefix}-01`);
   if (!employees) employees = db.prepare("SELECT name FROM attendance_employees ORDER BY sort_order, id").all()
     .map(r => ({ key: "n:" + r.name, odoo_id: null, name: r.name, company_id: null, company: "" }));
   const cells = {};
