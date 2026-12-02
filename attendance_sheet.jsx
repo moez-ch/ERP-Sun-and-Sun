@@ -99,8 +99,12 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
     if (lg) return lg;
     return "M";
   };
+  // synced with the Odoo employee card (Departure date): every day AFTER the last working day is empty, locked, not counted and not sent to Odoo
+  const departOf = useMemo(() => Object.fromEntries(sheet.employees.filter(e => e.departure).map(e => [e.key, e.departure])), [sheet.employees]);
+  const isGone = (empKey, day) => !!departOf[empKey] && day.key > departOf[empKey];
   const cellOf = (empKey, day) => sheet.cells[empKey]?.[day.key] || null;
   const codeOf = (empKey, day) => {
+    if (isGone(empKey, day)) return "";
     const h = holidayMap[day.key];
     if (h && !h.half && day.dow !== 0) return "RT"; // public holidays are locked
     return cellOf(empKey, day)?.code || autoCode(empKey, day);
@@ -168,7 +172,7 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
       t.lateArr += c.lateArr; t.earlyArr += c.earlyArr; t.earlyDep += c.earlyDep; t.lateDep += c.lateDep;
       if (c.net != null) t.net += c.net;
       t.restWork += c.restWork;
-      t.hourLeave += (sheet.leaves[empKey]?.[d.key]?.hours || 0) * 60;
+      if (!isGone(empKey, d)) t.hourLeave += (sheet.leaves[empKey]?.[d.key]?.hours || 0) * 60;
     });
     // step 4: overtime = work on rest days + overtime added by hand; each of the three discretionary amounts also
     // gets whatever the previous month carried over into this one
@@ -204,7 +208,7 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
   // A change is sent ~30 s later (several quick changes = one send); the month button sends everyone at once.
   const rowFor = emp => ({ emp_key: emp.key, name: emp.name, company: emp.company || "",
     // a working day with the Worked box unticked = not worked: sent as HT, which the Odoo automation turns into "clear that day"
-    days: days.map(d => { const code = codeOf(emp.key, d); return { date: d.key, code: (code === "M" || code === "HRT") && !flagsOf(emp.key, d).worked ? "HT" : code }; }),
+    days: days.map(d => { const code = codeOf(emp.key, d); if (isGone(emp.key, d)) return { date: d.key, code: "HT" }; return { date: d.key, code: (code === "M" || code === "HRT") && !flagsOf(emp.key, d).worked ? "HT" : code }; }),
     summary: summaryOf(emp.key) });
   const rowForRef = useRef(rowFor);
   rowForRef.current = rowFor;
@@ -428,6 +432,10 @@ export default function AttendanceSheet({ colors, font, lang, year, month, isAdm
                   <td style={{ ...td, ...stickyName }} title={emp.name}>{emp.name}</td>
                   <td style={{ ...td, ...stickyComp }} title={emp.company}>{emp.company || "—"}</td>
                   {days.map(d => {
+                    if (isGone(emp.key, d)) return (
+                      <td key={d.key} style={{ ...td, background: `${colors.textDim}14`, cursor: "not-allowed" }}
+                        title={tr(`Left the company on ${departOf[emp.key]} (Odoo employee card) — locked`, `${departOf[emp.key]} tarihinde ayrıldı (Odoo çalışan kartı) — kilitli`)} />
+                    );
                     const code = codeOf(emp.key, d);
                     const s = codeStyle(code);
                     const manual = !!cellOf(emp.key, d)?.code && !(holidayMap[d.key] && !holidayMap[d.key].half && d.dow !== 0);

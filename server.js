@@ -2208,6 +2208,9 @@ app.put("/attendance/sheet/:empKey/:date", authenticate, (req, res) => {
   const { empKey, date } = req.params;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^[on]:/.test(empKey)) return res.status(400).json({ error: "bad key or date" });
   const b = req.body || {};
+  // days after an employee's Odoo Departure date are locked
+  const gone = (_attOdooEmp.list || []).find(e => e.key === empKey);
+  if (gone && gone.departure && date > gone.departure) return res.status(409).json({ error: "left the company on " + gone.departure });
   const cur = db.prepare("SELECT code, multinet, travel, worked FROM attendance_sheet WHERE emp_key = ? AND date = ?").get(empKey, date)
     || { code: "", multinet: null, travel: null, worked: null };
   const next = { ...cur };
