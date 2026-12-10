@@ -876,6 +876,19 @@ function companyCore(name, take = 2) {
   return toks.slice(0, take).join(" ");
 }
 
+// Turkish-aware folding + significant words (legal-form words dropped): used to reject wrong fuzzy matches.
+const foldTr = x => String(x || "").toLocaleLowerCase("tr").replace(/ı/g, "i").replace(/ç/g, "c").replace(/ğ/g, "g").replace(/ö/g, "o").replace(/ş/g, "s").replace(/ü/g, "u");
+const LEGAL_FORM_FOLDED = new Set([...LEGAL_FORM_WORDS].map(foldTr));
+const sigTokens = x => foldTr(x).split(/[^a-z0-9]+/).filter(w => w.length > 1 && !LEGAL_FORM_FOLDED.has(w));
+// the same company? brand (first significant word) equal and >=75% of the shorter name's words present (abbreviations such as "Sis." ~ "Sistemleri" count)
+function confidentMatch(typed, candName) {
+  const a = sigTokens(typed), b = sigTokens(candName);
+  if (!a.length || !b.length || a[0] !== b[0]) return false;
+  const has = (list, w) => list.some(x => x === w || (w.length >= 3 && x.startsWith(w)) || (x.length >= 3 && w.startsWith(x)));
+  const common = a.filter(w => has(b, w)).length;
+  return common / Math.min(a.length, b.length) >= 0.75;
+}
+
 // Returns {ids, matchedBy} — or {disabled:true} when Odoo creds are missing.
 async function findOdooPartner({ name, taxNo }) {
   const raw = String(taxNo || "").trim();
@@ -894,16 +907,27 @@ async function findOdooPartner({ name, taxNo }) {
   if (ids === null) return { disabled: true };
   if (ids.length) return { ids, matchedBy: "name" };
 
+  // Fuzzy fallbacks. A short "core" ("Mim İç") is a SUBSTRING of unrelated names ("Art-Mim İç Mimari ..."), so every candidate is checked
+  // against the whole typed name and rejected unless it is really the same company (10 Dec 2026: a quote for "Mim İç ve Dış Mekan Baskı ..." was
+  // filed on "Art-Mim İç Mimari ..."). No confident match -> no match: nothing is posted / filled.
+  const confident = async idList => {
+    if (!idList || !idList.length) return [];
+    const rows = await odooExec("res.partner", "read", [idList, ["name"]]);
+    return (rows || []).filter(r => confidentMatch(nm, r.name)).map(r => r.id);
+  };
   for (const take of [3, 2]) {
     const core = companyCore(nm, take);
     if (core.length < 4) continue;
-    ids = await odooExec("res.partner", "search",
-      [[["is_company", "=", true], ["name", "ilike", core]]], { limit: 5 });
-    if (ids && ids.length) return { ids, matchedBy: `core:${core}` };
+    const cand = await odooExec("res.partner", "search",
+      [[["is_company", "=", true], ["name", "ilike", core]]], { limit: 25 });
+    const ok = await confident(cand);
+    if (ok.length) return { ids: ok.slice(0, 5), matchedBy: `core:${core}` };
   }
-  // last resort: people as well as companies
-  ids = await odooExec("res.partner", "search", [[["name", "ilike", nm]]], { limit: 5 });
-  return { ids: ids || [], matchedBy: ids && ids.length ? "any" : "" };
+  // last resort: people as well as companies - same confidence rule
+  const anyIds = await confident(await odooExec("res.partner", "search", [[["name", "ilike", nm]]], { limit: 25 }));
+  if (anyIds.length) return { ids: anyIds.slice(0, 5), matchedBy: "any" };
+  console.log(`[odoo match] no confident partner for "${nm}" - nothing will be posted / filled`);
+  return { ids: [], matchedBy: "" };
 }
 
 // Post a chatter note that actually RENDERS its HTML.
